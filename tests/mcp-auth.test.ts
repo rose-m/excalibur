@@ -384,7 +384,9 @@ test("official authenticated MCP clients enforce user/org boundaries and edits r
     });
     assert.equal(browser.status, 201);
     const ticket = (await browser.json() as { ticket: string }).ticket;
-    socket = new WebSocket(`${publicUrl.replace("http:", "ws:")}/api/canvases/${canvas.canvasId}/live?ticket=${ticket}`, { origin: publicUrl });
+    socket = new WebSocket(`${publicUrl.replace("http:", "ws:")}/api/canvases/${canvas.canvasId}/live`, { origin: publicUrl });
+    await once(socket, "open");
+    socket.send(JSON.stringify({ type: "auth", ticket }));
     await once(socket, "message");
     const update = once(socket, "message");
     const edited = await a.callTool({ name: "apply_mutations", arguments: {

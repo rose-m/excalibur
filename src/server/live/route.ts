@@ -1,14 +1,18 @@
+import { pendingConnections, type LiveAuthOptions } from "./pending-auth.js";
 import { upgradeWebSocket } from "@hono/node-server";
 import type { MiddlewareHandler } from "hono";
 import type { WSContext } from "hono/ws";
 import type { WebSocket } from "ws";
-import { ZodError } from "zod";
+import { developmentContext, type OperationContext } from "../auth/context.js";
+import type { ConnectionTickets } from "../auth/tickets.js";
+import { z, ZodError } from "zod";
 import { clientMessageSchema } from "../../shared/live.js";
 import type { ServerMessage } from "../../shared/live.js";
 import { ServiceError } from "../canvas/errors.js";
 import type { CanvasService } from "../canvas/service.js";
 import type { HttpEnv } from "../http/types.js";
 
+const authMessage = z.strictObject({ type: z.literal("auth"), ticket: z.string() });
 const maxPendingMessages = 64;
 const maxPendingBytes = 32 * 1024 * 1024;
 
@@ -22,15 +26,18 @@ function send(socket: WSContext, message: ServerMessage) {
   socket.send(JSON.stringify(message));
 }
 
-export function liveCanvasRoute(service: CanvasService): MiddlewareHandler<HttpEnv> {
+export function liveCanvasRoute(service: CanvasService, tickets?: ConnectionTickets, options?: LiveAuthOptions): MiddlewareHandler<HttpEnv> {
+  const reserve = pendingConnections(options);
   return async (c, next) => {
-    // Origin validation and (in authenticated mode) single-use ticket consumption
-    // run before this. Require Origin even for non-browser clients; long-lived
-    // access tokens never travel in the URL.
-    if (!c.req.header("origin")) throw new ServiceError(403, "WebSocket Origin is required");
-    const context = c.get("context");
+    const origin = c.req.header("origin");
+    if (!origin) throw new ServiceError(403, "WebSocket Origin is required");
+    if (c.req.header("upgrade")?.toLowerCase() !== "websocket") throw new ServiceError(400, "WebSocket upgrade required");
+    if (c.req.query("ticket") !== undefined) throw new ServiceError(400, "URL tickets are not supported");
+    if (tickets && c.req.header("authorization")) throw new ServiceError(401, "Authenticate in the first message");
     const id = c.req.param("id")!;
-    await service.getMetadata(context, id);
+    if (!tickets) await service.getMetadata(developmentContext, id);
+    let context: OperationContext | undefined;
+    const pending = tickets ? reserve(c.env?.incoming?.socket, c.req.header("x-real-ip")) : undefined;
     let editor: Awaited<ReturnType<CanvasService["openLiveSession"]>> | undefined;
     const initialization = new AbortController();
     let closed = false;
@@ -39,24 +46,51 @@ export function liveCanvasRoute(service: CanvasService): MiddlewareHandler<HttpE
     let pendingMessages = 0;
     let pendingBytes = 0;
     const cleanup = () => { closed = true; initialization.abort(); editor?.close(); };
+    function start(socket: WSContext, context: OperationContext) {
+      ready = service.openLiveSession(context, id, {
+        snapshot: (canvas, comments) => { if (!closed) send(socket, { type: "snapshot", canvas, comments }); },
+        update: update => send(socket, { type: "update", update }),
+        comments: state => send(socket, { type: "comments", state }),
+        metadata: metadata => send(socket, { type: "metadata", metadata }),
+        deleted: () => {
+          try { send(socket, { type: "deleted", canvasId: id }); }
+          finally { cleanup(); socket.close(1008, "Canvas deleted"); }
+        },
+      }, initialization.signal).then(session => {
+        editor = session;
+        if (closed) session.close();
+      }).catch(() => { cleanup(); socket.close(1008, "Canvas unavailable"); });
+    }
     return upgradeWebSocket(() => ({
       onOpen(_event, socket) {
-        ready = service.openLiveSession(context, id, {
-          snapshot: (canvas, comments) => { if (!closed) send(socket, { type: "snapshot", canvas, comments }); },
-          update: update => send(socket, { type: "update", update }),
-          comments: state => send(socket, { type: "comments", state }),
-          metadata: metadata => send(socket, { type: "metadata", metadata }),
-          deleted: () => {
-            try { send(socket, { type: "deleted", canvasId: id }); }
-            finally { cleanup(); socket.close(1008, "Canvas deleted"); }
-          },
-        }, initialization.signal).then(session => {
-          editor = session;
-          if (closed) session.close();
-        }).catch(() => { cleanup(); socket.close(1008, "Canvas unavailable"); });
+        if (!pending) {
+          context = developmentContext;
+          start(socket, context);
+          return;
+        }
+        pending.watch();
       },
       onMessage(event, socket) {
         if (closed) return;
+        if (!context) {
+          if (!pending || !tickets) return socket.close(4401, "Live authentication required");
+          try {
+            if (typeof event.data !== "string" || Buffer.byteLength(event.data) > 256) {
+              throw new Error("Invalid auth message");
+            }
+            const { ticket } = authMessage.parse(JSON.parse(event.data));
+            context = tickets.consume(ticket, id, origin);
+          } catch {
+            closed = true;
+            socket.close(4401, "Live authentication failed");
+            pending.reject();
+            return;
+          }
+          pending.release();
+          start(socket, context);
+          return;
+        }
+        const principal = context;
         // Reject binary input immediately rather than retaining it in the queue.
         if (typeof event.data !== "string") {
           send(socket, { type: "error", status: 400, message: "Text JSON messages only" });
@@ -84,7 +118,7 @@ export function liveCanvasRoute(service: CanvasService): MiddlewareHandler<HttpE
               const message = clientMessageSchema.parse(body);
               if (message.type === "selection") { await editor?.setSelection(message.elementIds); return; }
               requestId = message.requestId;
-              const update = await service.mutate(context, id, message.mutation);
+              const update = await service.mutate(principal, id, message.mutation);
               send(socket, { type: "ack", requestId, update });
             } catch (error) {
               const status = error instanceof ServiceError ? error.status : error instanceof ZodError ? 400 : 500;

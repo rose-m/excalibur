@@ -127,7 +127,9 @@ test("HTTP, MCP and live clients enforce sharing and creator-only canvas managem
     const response = await request(`/api/canvases/${canvasId}/live-ticket`, identity, { method: "POST" });
     assert.equal(response.status, 201);
     const { ticket } = await response.json() as { ticket: string };
-    const socket = new WebSocket(`${base.replace("http:", "ws:")}/api/canvases/${canvasId}/live?ticket=${ticket}`, { origin: base });
+    const socket = new WebSocket(`${base.replace("http:", "ws:")}/api/canvases/${canvasId}/live`, { origin: base });
+    await once(socket, "open");
+    socket.send(JSON.stringify({ type: "auth", ticket }));
     sockets.push(socket);
     const snapshot = await nextMessage(socket, "snapshot");
     assert.equal(snapshot.type, "snapshot");
@@ -179,13 +181,12 @@ test("HTTP, MCP and live clients enforce sharing and creator-only canvas managem
     for (const suffix of ["", "/comments", "/live-ticket"]) {
       assert.equal((await request(`${path}${suffix}`, "member", suffix === "/live-ticket" ? { method: "POST" } : {})).status, 404);
     }
-    const staleSocket = new WebSocket(`${base.replace("http:", "ws:")}${path}/live?ticket=${pendingTicket}`, { origin: base });
+    const staleSocket = new WebSocket(`${base.replace("http:", "ws:")}${path}/live`, { origin: base });
     sockets.push(staleSocket);
-    staleSocket.on("error", () => {});
-    const [, rejectedUpgrade] = await once(staleSocket, "unexpected-response");
-    rejectedUpgrade.resume();
-    staleSocket.terminate();
-    assert.equal(rejectedUpgrade.statusCode, 404, "tickets issued before unsharing cannot open a new connection");
+    await once(staleSocket, "open");
+    staleSocket.send(JSON.stringify({ type: "auth", ticket: pendingTicket }));
+    const [code] = await once(staleSocket, "close");
+    assert.equal(code, 1008, "tickets issued before unsharing cannot open a new session");
     for (const name of ["get_canvas", "get_comments", "get_canvas_screenshot"]) {
       const denied = await memberClient.callTool({ name, arguments: { canvasId: canvas.id } });
       assert.equal((denied.structuredContent as { error: { status: number } }).error.status, 404);

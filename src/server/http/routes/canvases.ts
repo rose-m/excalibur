@@ -2,7 +2,6 @@ import { Hono } from "hono";
 import type { CanvasService } from "../../canvas/service.js";
 import { readJson } from "../json.js";
 import type { HttpEnv } from "../types.js";
-import { liveCanvasRoute } from "../../live/route.js";
 import type { Authentication } from "../../auth/propelauth.js";
 import type { CanvasListItem } from "../../../shared/canvas.js";
 import { developmentContext } from "../../auth/context.js";
@@ -39,7 +38,6 @@ export function createCanvasRoutes(service: CanvasService, authentication?: Auth
     c.json(await service.mutate(c.get("context"), c.req.param("id"), await readJson(c.req))));
   routes.patch("/:id/visibility", async c =>
     c.json(await service.setVisibility(c.get("context"), c.req.param("id"), await readJson(c.req))));
-  routes.get("/:id/live", liveCanvasRoute(service));
   routes.get("/:id/comments", async c => c.json(await service.comments.get(c.get("context"), c.req.param("id"))));
   routes.post("/:id/comments", async c => c.json(await service.comments.create(c.get("context"), c.req.param("id"), await readJson(c.req)), 201));
   routes.delete("/:id/comments/:commentId", async c => c.json(await service.comments.resolve(c.get("context"), c.req.param("id"), c.req.param("commentId"))));

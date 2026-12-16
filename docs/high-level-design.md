@@ -241,7 +241,7 @@ Do not carry over the reference project's global canvas state, broadcast-to-all 
 - Document backup and restore for the database and assets as one consistent dataset.
 - Supply a basic Docker Compose setup for local development and self-hosting.
 
-Authentication and canvas authorization must cover all routes, rendering, asset access, and WebSocket upgrades. Include origin validation, input and payload limits, and safe handling of tokens in logs. Do not put long-lived bearer tokens in WebSocket URLs.
+Authentication and canvas authorization must cover all routes, rendering, asset access, and live sessions. Validate Host and Origin before WebSocket upgrade. In authenticated mode, obtain a single-use ticket via `POST /api/canvases/:id/live-ticket` and send `{"type":"auth","ticket":"…"}` as the first text message within two seconds. Never put credentials in the WebSocket URL or log the auth message. Validate the ticket and canvas access before subscribing or sending a snapshot. Reconnect with a fresh ticket.
 
 ## Deferred decisions and non-goals
 

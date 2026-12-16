@@ -122,7 +122,12 @@ headless PNG/SVG images. MCP organization selection is independent of the browse
   Migrations run at startup. Changing env credentials does not update existing database roles.
 - Use HTTPS/WSS and preserve the public Host header, including on health probes.
   Proxies must support WebSockets/MCP streaming and 24 MiB requests. Redact live-route
-  query strings and authorization headers from logs.
+  query strings, authorization headers and live auth messages from logs.
+- Live authentication allows 8 pending sockets per peer IP and 128 total for up
+  to two seconds. Behind a reverse proxy, set `LIVE_TRUSTED_PROXY` to its exact
+  peer IP **only if** it overwrites `X-Real-IP` with the actual client IP.
+  Otherwise clients sharing that proxy share its limit. For multiple proxies,
+  enforce per-client limits at the edge as well.
 - Sharing or membership changes do not forcibly disconnect existing live subscriptions.
 - If disconnected with unconfirmed edits, export unsaved work before reloading;
   offline edits are not replayed automatically.
