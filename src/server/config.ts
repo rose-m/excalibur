@@ -52,6 +52,7 @@ export const config = {
   port,
   publicUrl,
   allowedOrigins,
+  liveAuth: process.env.LIVE_TRUSTED_PROXY ? { trustedProxy: process.env.LIVE_TRUSTED_PROXY } : {},
   database,
   webDirectory: resolve("dist/web"),
 };

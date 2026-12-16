@@ -69,6 +69,7 @@ class FakeSocket implements LiveSocket {
   onopen: LiveSocket["onopen"] = null;
   sent: { type: "mutate"; requestId: string; mutation: Mutation }[] = [];
   selections: string[][] = [];
+  open() { this.onopen?.call(this as unknown as WebSocket, new Event("open")); }
   send(data: Parameters<LiveSocket["send"]>[0]) {
     const message = JSON.parse(data as string);
     if (message.type === "selection") this.selections.push(message.elementIds);
@@ -188,14 +189,69 @@ test("ticket authentication waits before opening and fetches a fresh ticket on r
     assert.equal(sockets.length, 0, "a socket must not open before authorization completes");
     await Promise.resolve();
     assert.equal(new URL(urls[0]!).protocol, "wss:");
-    assert.equal(new URL(urls[0]!).searchParams.get("ticket"), "ticket-1");
+    assert.equal(new URL(urls[0]!).search, "");
+    assert.deepEqual(sockets[0]!.sent, []);
+    sockets[0]!.open();
+    assert.deepEqual(sockets[0]!.sent, [{ type: "auth", ticket: "ticket-1" }]);
     sockets[0]!.message({ type: "snapshot", canvas });
     editor.applyAll();
     sockets[0]!.disconnect();
     await new Promise(resolve => setTimeout(resolve, 450));
     assert.equal(issues, 2);
-    assert.equal(new URL(urls[1]!).searchParams.get("ticket"), "ticket-2");
+    assert.equal(new URL(urls[1]!).search, "");
+    assert.deepEqual(sockets[1]!.sent, []);
+    sockets[1]!.open();
+    assert.deepEqual(sockets[1]!.sent, [{ type: "auth", ticket: "ticket-2" }]);
   } finally { client.dispose(); }
+});
+
+test("ticket failures retry with fresh credentials but canvas denials stop retries", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const sockets: FakeSocket[] = [];
+  const statuses: LiveStatus[] = [];
+  let issues = 0;
+  const client = new LiveCanvas(document(), new DeferredEditor(), status => statuses.push(status), {
+    baseUrl: "https://app.example",
+    getTicket: async () => String(++issues),
+    createSocket: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; },
+  });
+  try {
+    client.connect();
+    await Promise.resolve();
+    sockets[0]!.open();
+    sockets[0]!.disconnect(4401);
+    t.mock.timers.tick(400);
+    await Promise.resolve();
+    sockets[1]!.open();
+    assert.deepEqual(sockets[1]!.sent, [{ type: "auth", ticket: "2" }]);
+    sockets[1]!.disconnect(1008);
+    t.mock.timers.tick(10_000);
+    assert.equal(issues, 2);
+    assert.match(statuses.at(-1)!.error, /access is no longer available/);
+  } finally { client.dispose(); }
+});
+
+test("replacing a connecting socket closes it and development mode sends no auth", async () => {
+  const sockets: FakeSocket[] = [];
+  const options = {
+    baseUrl: "https://app.example",
+    createSocket: () => { const socket = new FakeSocket(); sockets.push(socket); return socket; },
+  };
+  const client = new LiveCanvas(document(), new DeferredEditor(), () => {}, { ...options, getTicket: async () => "ticket" });
+  const local = new LiveCanvas(document(), new DeferredEditor(), () => {}, options);
+  try {
+    client.connect();
+    await Promise.resolve();
+    sockets[0]!.readyState = 0;
+    client.connect();
+    await Promise.resolve();
+    assert.equal(sockets[0]!.readyState, 3);
+    sockets[0]!.open();
+    assert.deepEqual(sockets[0]!.sent, []);
+    local.connect();
+    sockets[2]!.open();
+    assert.deepEqual(sockets[2]!.sent, []);
+  } finally { client.dispose(); local.dispose(); }
 });
 
 test("disposing during ticket issuance prevents a late socket; auth failures never open one", async () => {

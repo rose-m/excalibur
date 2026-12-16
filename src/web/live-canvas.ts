@@ -29,6 +29,7 @@ type SubmittedMutation = {
 
 export class LiveCanvas {
   private socket: LiveSocket | undefined;
+  private attempt = 0;
   private known: Scene;
   private differ: SceneDiffer;
   private settings: SharedSettingsTracker;
@@ -64,6 +65,10 @@ export class LiveCanvas {
 
   connect() {
     if (this.stopped || this.blocked) return;
+    if (this.ready) return;
+    const attempt = ++this.attempt;
+    clearTimeout(this.reconnect);
+    this.closeSocket();
     const recovery = this.options.recovery;
     if (recovery?.canvasId === this.canvas.id && (recovery.unsaved || recovery.error)) {
       this.dirty = recovery.unsaved;
@@ -75,17 +80,22 @@ export class LiveCanvas {
     this.status({ ready: false, message: "Connecting…", error: "" });
     if (this.options.getTicket) {
       void this.options.getTicket().then(ticket => {
-        if (!this.stopped && !this.blocked) this.openSocket(ticket);
-      }).catch(() => { if (!this.stopped && !this.blocked) this.fail("Could not authorize live access. Export unsaved work, then reload to sign in again."); });
+        if (!this.stopped && !this.blocked && attempt === this.attempt) this.openSocket(ticket);
+      }).catch(() => { if (!this.stopped && !this.blocked && attempt === this.attempt) this.fail("Could not authorize live access. Export unsaved work, then reload to sign in again."); });
     } else this.openSocket();
   }
 
   private openSocket(ticket?: string) {
     const url = new URL(`/api/canvases/${this.canvas.id}/live`, this.options.baseUrl ?? window.location.href);
-    if (ticket) url.searchParams.set("ticket", ticket);
     url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
     const socket = this.options.createSocket ? this.options.createSocket(url.href) : new WebSocket(url);
     this.socket = socket;
+    if (ticket !== undefined) socket.onopen = () => {
+      socket.onopen = null;
+      if (!this.stopped && !this.blocked && this.socket === socket) {
+        socket.send(JSON.stringify({ type: "auth", ticket }));
+      }
+    };
     socket.onmessage = (event) => {
       if (this.stopped || this.blocked || this.socket !== socket) return;
       try {
@@ -147,6 +157,7 @@ export class LiveCanvas {
     };
     socket.onclose = (event) => {
       if (this.stopped || this.blocked || this.socket !== socket) return;
+      // Ticket failures (4401) retry with a fresh ticket, just like network loss.
       const unsaved = this.hasUnsavedChanges();
       this.ready = false;
       clearTimeout(this.timer);
@@ -391,13 +402,17 @@ export class LiveCanvas {
     this.timer = undefined;
     clearTimeout(this.acknowledgment);
     clearTimeout(this.reconnect);
-    const socket = this.socket;
-    if (socket) {
-      socket.onmessage = null;
-      socket.onclose = null;
-      if (socket.readyState === 0) socket.onopen = () => socket.close();
-      else socket.close();
-    }
+    this.closeSocket();
     return recovery;
+  }
+
+  private closeSocket() {
+    const socket = this.socket;
+    this.socket = undefined;
+    if (!socket) return;
+    socket.onmessage = null;
+    socket.onclose = null;
+    socket.onopen = null;
+    socket.close();
   }
 }

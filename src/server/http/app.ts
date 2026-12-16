@@ -10,13 +10,15 @@ import { createWebRoutes } from "./routes/web.js";
 import type { HttpEnv } from "./types.js";
 import { createMcpRoutes } from "../mcp/route.js";
 import type { Authentication } from "../auth/propelauth.js";
+import type { LiveAuthOptions } from "../live/pending-auth.js";
+import { liveCanvasRoute } from "../live/route.js";
 import { ConnectionTickets } from "../auth/tickets.js";
 import { ServiceError } from "../canvas/errors.js";
 import type { McpAuthentication } from "../auth/mcp.js";
 import { createMcpSecurity, isMcpEndpoint, isMcpMetadataEndpoint } from "../mcp/security.js";
 import { applicationOrigin } from "./origins.js";
 
-export function createApp(service: CanvasService, webDirectory: string, port: number, publicUrl = `http://127.0.0.1:${port}`, network: { allowLocal?: boolean; localAddresses?: string[]; allowedOrigins?: readonly string[] } = {}, authentication?: Authentication, mcpAuthentication?: McpAuthentication) {
+export function createApp(service: CanvasService, webDirectory: string, port: number, publicUrl = `http://127.0.0.1:${port}`, network: { allowLocal?: boolean; localAddresses?: string[]; allowedOrigins?: readonly string[]; liveAuth?: LiveAuthOptions } = {}, authentication?: Authentication, mcpAuthentication?: McpAuthentication) {
   if (mcpAuthentication && !authentication) throw new Error("MCP OAuth requires authenticated mode");
   const app = new Hono<HttpEnv>();
   const allowedOrigins = new Set([publicUrl, ...(network.allowedOrigins ?? []).map(value => applicationOrigin(value, "ALLOWED_ORIGINS"))]);
@@ -50,31 +52,25 @@ export function createApp(service: CanvasService, webDirectory: string, port: nu
     // Do not trust forwarded headers; the proxy must preserve the public Host.
     await next();
   } : localRequestsOnly(port, policy));
+  // Host and origin policy applies before upgrade. Live sessions authenticate
+  // with a one-use ticket in their first message, not HTTP credentials.
+  app.get("/api/canvases/:id/live", liveCanvasRoute(service, authentication ? tickets : undefined, network.liveAuth));
   app.use("*", async (c, next) => {
     if (!authentication) c.set("context", developmentContext);
     else if (isMcpEndpoint(c.req.path) || isMcpMetadataEndpoint(c.req.path)) {
       if (!mcpSecurity) throw new ServiceError(503, "MCP authentication is not configured");
       return mcpSecurity(c, next);
     } else if (c.req.path.startsWith("/api/") && c.req.path !== "/api/auth/config") {
-      const match = /^\/api\/canvases\/([^/]+)(?:\/(.*))?$/.exec(c.req.path);
-      const canvasId = match ? decodeURIComponent(match[1]!) : undefined;
-      if (canvasId && match?.[2] === "live") {
-        const origin = c.req.header("origin");
-        if (!origin) throw new ServiceError(403, "WebSocket Origin is required");
-        if (c.req.header("upgrade")?.toLowerCase() !== "websocket") throw new ServiceError(400, "WebSocket upgrade required");
-        c.set("context", tickets.consume(c.req.query("ticket"), canvasId, origin));
-      } else {
-        const principal = await authentication.authenticate(c.req.header("authorization"));
-        if (c.req.path === "/api/auth/me") {
-          if (c.req.method !== "GET") throw new ServiceError(405, "Method not allowed");
-          return c.json(principal);
-        }
-        const organizationId = c.req.header("x-organization-id")
-          ?? (principal.organizations.length === 1 ? principal.organizations[0]!.id : undefined);
-        if (!organizationId) throw new ServiceError(403, "Select an organization to continue");
-        if (!principal.organizations.some(org => org.id === organizationId)) throw new ServiceError(403, "Organization access is no longer available");
-        c.set("context", { userId: principal.userId, organizationId });
+      const principal = await authentication.authenticate(c.req.header("authorization"));
+      if (c.req.path === "/api/auth/me") {
+        if (c.req.method !== "GET") throw new ServiceError(405, "Method not allowed");
+        return c.json(principal);
       }
+      const organizationId = c.req.header("x-organization-id")
+        ?? (principal.organizations.length === 1 ? principal.organizations[0]!.id : undefined);
+      if (!organizationId) throw new ServiceError(403, "Select an organization to continue");
+      if (!principal.organizations.some(org => org.id === organizationId)) throw new ServiceError(403, "Organization access is no longer available");
+      c.set("context", { userId: principal.userId, organizationId });
     }
     await next();
   });

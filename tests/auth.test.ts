@@ -154,13 +154,17 @@ test("multi-org browser requests isolate the same user's canvases, comments and 
   } finally { await app.closeMcp(); await repository.close(); }
 });
 
-test("WebSockets require fresh tickets; replay and cross-canvas upgrades are rejected", { timeout: 10_000 }, async () => {
+test("WebSockets require fresh tickets; replay and cross-canvas messages are rejected", { timeout: 10_000 }, async () => {
   const repository = await createTestRepository();
   const service = new CanvasService(repository);
   const { auth } = authentication();
   // The public host need not equal the internal listener address behind a proxy.
   const origin = "http://localhost:3000";
-  const app = createApp(service, "dist/web", 3000, origin, {}, auth);
+  const alternate = "http://localhost:3001";
+  const app = createApp(service, "dist/web", 3000, origin, {
+    allowedOrigins: [alternate],
+    liveAuth: { maxPending: 2, maxPerAddress: 1, timeoutMs: 400, trustedProxy: "127.0.0.1" },
+  }, auth);
   const live = createLiveServer();
   const server = createAdaptorServer({ fetch: app.fetch, websocket: live.adapter });
   server.listen(0, "127.0.0.1");
@@ -176,35 +180,86 @@ test("WebSockets require fresh tickets; replay and cross-canvas upgrades are rej
     assert.equal(response.status, 201);
     return (await response.json() as { ticket: string }).ticket;
   }
-  function socket(id: string, ticket?: string, requestOrigin = origin) {
-    const client = new WebSocket(`${base}/api/canvases/${id}/live${ticket ? `?ticket=${ticket}` : ""}`, {
-      origin: requestOrigin, headers: { host: "localhost:3000" },
+  function socket(id: string, requestOrigin = origin, query = "", address = "192.0.2.1") {
+    const client = new WebSocket(`${base}/api/canvases/${id}/live${query}`, {
+      origin: requestOrigin, headers: { host: "localhost:3000", "x-real-ip": address },
     });
     client.on("error", () => {});
     clients.push(client);
     return client;
   }
-  async function rejected(id: string, ticket?: string, requestOrigin = origin) {
-    const client = socket(id, ticket, requestOrigin);
+  async function rejected(client: WebSocket) {
     const [, response] = await once(client, "unexpected-response");
     response.resume();
     client.terminate();
     return response.statusCode;
   }
+  // Pending slots are released on server TCP close, which can follow client close.
+  function pendingSocket(id: string, requestOrigin = origin, address?: string) {
+    const released = once(live.sockets, "connection").then(([, request]) => once(request.socket, "close"));
+    return { client: socket(id, requestOrigin, "", address), released };
+  }
+  const authFrame = (ticket: string) => JSON.stringify({ type: "auth", ticket });
+  async function denied(id: string, message: string | Buffer, requestOrigin = origin) {
+    const { client, released } = pendingSocket(id, requestOrigin);
+    client.on("message", () => assert.fail("unauthenticated socket received data"));
+    await once(client, "open");
+    client.send(message);
+    const [code] = await once(client, "close");
+    assert.equal(code, 4401);
+    await released;
+  }
   try {
-    assert.equal(await rejected(canvas.id), 401);
+    assert.equal(await rejected(socket(canvas.id, "https://evil.example")), 403);
+    assert.equal(await rejected(socket(canvas.id, origin, `?ticket=${await issue()}`)), 400);
+    const wrongOrigin = await issue();
+    await denied(canvas.id, authFrame(wrongOrigin), alternate);
+    await denied(canvas.id, authFrame(wrongOrigin));
+    await denied(canvas.id, "not json");
+    await denied(canvas.id, JSON.stringify({ type: "selection", elementIds: [] }));
+    await denied(canvas.id, Buffer.from(authFrame(await issue())));
+    await denied(canvas.id, authFrame(await issue()) + " ".repeat(256));
     const ticket = await issue();
-    const client = socket(canvas.id, ticket);
+    const client = socket(canvas.id);
+    await once(client, "open");
+    client.send(authFrame(ticket));
     const [snapshot] = await once(client, "message");
     assert.equal(JSON.parse(snapshot.toString()).type, "snapshot");
-    assert.equal(await rejected(canvas.id, ticket), 401);
-    assert.equal(await rejected(other.id, await issue()), 401);
-    assert.equal(await rejected(canvas.id, await issue(), "https://evil.example"), 403);
+    await denied(canvas.id, authFrame(ticket));
+    await denied(other.id, authFrame(await issue()));
     client.close();
     await once(client, "close");
-    const reconnect = socket(canvas.id, await issue());
+    const reconnect = socket(canvas.id);
+    await once(reconnect, "open");
+    reconnect.send(authFrame(await issue()));
     const [fresh] = await once(reconnect, "message");
     assert.equal(JSON.parse(fresh.toString()).canvas.id, canvas.id);
+    // Authenticated connections no longer count against admission limits.
+    const { client: idle, released: idleReleased } = pendingSocket(canvas.id);
+    await once(idle, "open");
+    const timedOut = once(idle, "close");
+    assert.equal(await rejected(socket(canvas.id)), 429);
+    const { client: second, released: secondReleased } = pendingSocket(canvas.id, origin, "192.0.2.2");
+    await once(second, "open");
+    assert.equal(await rejected(socket(canvas.id, origin, "", "192.0.2.3")), 503);
+    second.close();
+    await once(second, "close");
+    await Promise.all([timedOut, idleReleased, secondReleased]);
+
+    // An unfinished message is cut off before ws emits a complete message.
+    const { client: fragmented, released: fragmentedReleased } = pendingSocket(canvas.id);
+    await once(fragmented, "open");
+    const closed = once(fragmented, "close");
+    fragmented.send("x".repeat(2048), { fin: false });
+    await Promise.all([closed, fragmentedReleased]);
+    const valid = socket(canvas.id);
+    await once(valid, "open");
+    valid.send(authFrame(await issue()));
+    const [afterLimits] = await once(valid, "message");
+    assert.equal(JSON.parse(afterLimits.toString()).type, "snapshot");
+    valid.send(JSON.stringify({ type: "selection", elementIds: [] }) + " ".repeat(4096));
+    valid.ping();
+    await once(valid, "pong");
   } finally {
     for (const client of clients) client.terminate();
     for (const socket of live.sockets.clients) socket.terminate();
